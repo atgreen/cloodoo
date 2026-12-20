@@ -415,7 +415,8 @@
                                 (handler-case
                                     (let ((enriched-data (enrich-todo-input
                                                           (todo-title todo)
-                                                          (todo-description todo))))
+                                                          (todo-description todo)
+                                                          username)))
                                       (when enriched-data
                                         ;; Check if LLM says this belongs on a list
                                         (let ((list-name (getf enriched-data :list-name))
@@ -423,7 +424,7 @@
                                               (list-items (getf enriched-data :list-items)))
                                           (if (and list-name (stringp list-name) (> (length list-name) 0))
                                               ;; Redirect to list: create list item(s), delete TODO
-                                              (let ((list-def (db-find-list-by-name list-name)))
+                                              (let ((list-def (db-find-list-by-name list-name :user-id username)))
                                                 (if list-def
                                                     (let ((items-to-create
                                                             (if list-items

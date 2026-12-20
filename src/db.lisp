@@ -270,13 +270,6 @@
       CREATE INDEX IF NOT EXISTS idx_list_defs_current
       ON list_definitions(id, valid_to) WHERE valid_to IS NULL")
 
-    ;; Case-insensitive unique name index for current definitions
-    (handler-case
-        (sqlite:execute-non-query db "
-          CREATE UNIQUE INDEX IF NOT EXISTS idx_list_defs_unique_name
-          ON list_definitions(LOWER(name)) WHERE valid_to IS NULL")
-      (error () nil))  ; May fail if index exists with different definition
-
     ;; List items (temporal, no SQL FK — app-level integrity)
     (sqlite:execute-non-query db "
       CREATE TABLE IF NOT EXISTS list_items (
@@ -387,6 +380,14 @@
     (sqlite:execute-non-query db "
       CREATE INDEX IF NOT EXISTS idx_list_items_user_current
       ON list_items(user_id, valid_to) WHERE valid_to IS NULL")
+
+    ;; Current list names are unique per user, ignoring case.  This replaces
+    ;; idx_list_defs_unique_name, which made names unique across all users and
+    ;; so stopped two users from both having a Groceries list.
+    (sqlite:execute-non-query db "DROP INDEX IF EXISTS idx_list_defs_unique_name")
+    (sqlite:execute-non-query db "
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_list_defs_unique_user_name
+      ON list_definitions(user_id, LOWER(name)) WHERE valid_to IS NULL")
 
     ;;── Self-Service Registration Tables ──────────────────────────────────────
 
@@ -629,11 +630,15 @@
 
 ;;── App Settings Storage ──────────────────────────────────────────────────────
 
-(defun db-load-setting (key)
-  "Load a setting by KEY from the database, returning its value or NIL."
+(defun db-load-setting (key &key user-id)
+  "Load a setting by KEY from the database, returning its value or NIL.
+   USER-ID scopes the lookup for multi-user sync; NIL for standalone mode."
   (with-db (db)
-    (sqlite:execute-single db
-      "SELECT value FROM app_settings WHERE key = ?" key)))
+    (if user-id
+        (sqlite:execute-single db
+          "SELECT value FROM app_settings WHERE key = ? AND user_id = ?" key user-id)
+        (sqlite:execute-single db
+          "SELECT value FROM app_settings WHERE key = ?" key))))
 
 (defun db-load-setting-with-timestamp (key &key user-id)
   "Load a setting by KEY with its timestamp, returning (values value updated-at) or NIL.
@@ -1210,11 +1215,11 @@
   "Function to call when a setting changes. Called with (key value).
    Used by sync server to broadcast settings changes to connected clients.")
 
-(defun load-user-context ()
-  "Load the user context from the database.
-   Falls back to default template if not present."
+(defun load-user-context (&key user-id)
+  "Load the user context from the database; USER-ID picks whose on a
+   multi-user server.  Falls back to default template if not present."
   (ensure-db-initialized)
-  (or (db-load-setting "user_context")
+  (or (db-load-setting "user_context" :user-id user-id)
       *default-user-context*))
 
 (defun save-user-context (content)
@@ -1291,10 +1296,15 @@
              ;; If the most recent row for this ID has valid_to > incoming valid_from,
              ;; then a delete happened after this upsert was created — reject it.
              (let ((most-recent-valid-to
-                     (sqlite:execute-single db "
-                       SELECT MAX(valid_to) FROM list_definitions
-                       WHERE id = ? AND valid_to IS NOT NULL"
-                       (list-def-id list-def))))
+                     (if user-id
+                         (sqlite:execute-single db "
+                           SELECT MAX(valid_to) FROM list_definitions
+                           WHERE id = ? AND valid_to IS NOT NULL AND user_id = ?"
+                           (list-def-id list-def) user-id)
+                         (sqlite:execute-single db "
+                           SELECT MAX(valid_to) FROM list_definitions
+                           WHERE id = ? AND valid_to IS NOT NULL"
+                           (list-def-id list-def)))))
                (when (and most-recent-valid-to
                           (stringp most-recent-valid-to)
                           (timestamp-string> most-recent-valid-to now))
@@ -1305,17 +1315,20 @@
                  (sqlite:execute-non-query db "ROLLBACK")
                  (setf committed t)  ; prevent double rollback in cleanup
                  (return-from db-save-list-definition nil)))
-             ;; Mark existing current version as superseded (by id)
-             (sqlite:execute-non-query db "
-               UPDATE list_definitions SET valid_to = ?
-               WHERE id = ? AND valid_to IS NULL"
-               now (list-def-id list-def))
-             ;; Also supersede any current row with the same normalized name
-             ;; (handles merge when two devices independently created same-named list)
-             (sqlite:execute-non-query db "
-               UPDATE list_definitions SET valid_to = ?
-               WHERE LOWER(name) = LOWER(?) AND valid_to IS NULL"
-               now (list-def-name list-def))
+             ;; Mark existing current version as superseded (by id), and any
+             ;; current row with the same normalized name (handles merge when two
+             ;; devices independently created same-named list).  With USER-ID,
+             ;; only that user's rows: every user has a list with id "groceries".
+             (if user-id
+                 (sqlite:execute-non-query db "
+                   UPDATE list_definitions SET valid_to = ?
+                   WHERE (id = ? OR LOWER(name) = LOWER(?)) AND valid_to IS NULL
+                     AND user_id = ?"
+                   now (list-def-id list-def) (list-def-name list-def) user-id)
+                 (sqlite:execute-non-query db "
+                   UPDATE list_definitions SET valid_to = ?
+                   WHERE (id = ? OR LOWER(name) = LOWER(?)) AND valid_to IS NULL"
+                   now (list-def-id list-def) (list-def-name list-def)))
              ;; Insert the new version
              (apply #'sqlite:execute-non-query db
                (if user-id
@@ -1344,30 +1357,36 @@
         (unless committed
           (ignore-errors (sqlite:execute-non-query db "ROLLBACK")))))))
 
-(defun db-load-list-definitions ()
-  "Load all current (non-superseded) list definitions."
+(defun db-load-list-definitions (&key user-id)
+  "Load all current (non-superseded) list definitions.
+   USER-ID limits them to one user's lists; NIL for standalone mode."
   (ensure-db-initialized)
-  (with-db (db)
-    (let ((rows (sqlite:execute-to-list db "
-      SELECT row_id, id, name, description, sections, created_at,
-             device_id, valid_from, valid_to
-      FROM list_definitions
-      WHERE valid_to IS NULL
-      ORDER BY name COLLATE NOCASE")))
-      (mapcar #'row-to-list-definition rows))))
+  (if user-id
+      (db-load-user-lists user-id)
+      (with-db (db)
+        (mapcar #'row-to-list-definition
+                (sqlite:execute-to-list db "
+                  SELECT row_id, id, name, description, sections, created_at,
+                         device_id, valid_from, valid_to
+                  FROM list_definitions
+                  WHERE valid_to IS NULL
+                  ORDER BY name COLLATE NOCASE")))))
 
-(defun db-find-list-by-name (name)
+(defun db-find-list-by-name (name &key user-id)
   "Find a current list definition by exact case-insensitive name match.
+   USER-ID limits the search to one user's lists; NIL for standalone mode.
    Returns a list-definition or NIL."
-  (with-db (db)
-    (let ((rows (sqlite:execute-to-list db "
-      SELECT row_id, id, name, description, sections, created_at,
-             device_id, valid_from, valid_to
-      FROM list_definitions
-      WHERE LOWER(name) = LOWER(?) AND valid_to IS NULL"
-      name)))
-      (when rows
-        (row-to-list-definition (first rows))))))
+  (if user-id
+      (find name (db-load-user-lists user-id) :key #'list-def-name :test #'string-equal)
+      (with-db (db)
+        (let ((rows (sqlite:execute-to-list db "
+          SELECT row_id, id, name, description, sections, created_at,
+                 device_id, valid_from, valid_to
+          FROM list_definitions
+          WHERE LOWER(name) = LOWER(?) AND valid_to IS NULL"
+          name)))
+          (when rows
+            (row-to-list-definition (first rows)))))))
 
 (defun db-find-list-by-id (list-id &key user-id)
   "Find a current list definition by ID.
@@ -1464,17 +1483,27 @@
    Returns T on success, NIL if list doesn't exist."
   (with-db (db)
     ;; Validate list_id exists
-    (let ((list-exists (sqlite:execute-single db
-                         "SELECT 1 FROM list_definitions WHERE id = ? AND valid_to IS NULL"
-                         (list-item-list-id item))))
+    (let ((list-exists (if user-id
+                           (sqlite:execute-single db
+                             "SELECT 1 FROM list_definitions
+                              WHERE id = ? AND valid_to IS NULL AND user_id = ?"
+                             (list-item-list-id item) user-id)
+                           (sqlite:execute-single db
+                             "SELECT 1 FROM list_definitions WHERE id = ? AND valid_to IS NULL"
+                             (list-item-list-id item)))))
       (unless list-exists
         (llog:warn "Cannot save list item: list not found" :list-id (list-item-list-id item))
         (return-from db-save-list-item nil)))
     ;; Skip if data is unchanged
-    (let ((current (sqlite:execute-to-list db
-                     "SELECT list_id, title, section, checked, notes
-                      FROM list_items WHERE id = ? AND valid_to IS NULL"
-                     (list-item-id item))))
+    (let ((current (if user-id
+                       (sqlite:execute-to-list db
+                         "SELECT list_id, title, section, checked, notes
+                          FROM list_items WHERE id = ? AND valid_to IS NULL AND user_id = ?"
+                         (list-item-id item) user-id)
+                       (sqlite:execute-to-list db
+                         "SELECT list_id, title, section, checked, notes
+                          FROM list_items WHERE id = ? AND valid_to IS NULL"
+                         (list-item-id item)))))
       (when (and current (= (length current) 1))
         (destructuring-bind (cur-list-id cur-title cur-section cur-checked cur-notes)
             (first current)
@@ -1489,11 +1518,17 @@
       (sqlite:execute-non-query db "BEGIN IMMEDIATE")
       (unwind-protect
            (progn
-             ;; Mark existing current version as superseded
-             (sqlite:execute-non-query db "
-               UPDATE list_items SET valid_to = ?
-               WHERE id = ? AND valid_to IS NULL"
-               now (list-item-id item))
+             ;; Mark existing current version as superseded (only the
+             ;; saving user's row: another user's item with this id is untouched)
+             (if user-id
+                 (sqlite:execute-non-query db "
+                   UPDATE list_items SET valid_to = ?
+                   WHERE id = ? AND valid_to IS NULL AND user_id = ?"
+                   now (list-item-id item) user-id)
+                 (sqlite:execute-non-query db "
+                   UPDATE list_items SET valid_to = ?
+                   WHERE id = ? AND valid_to IS NULL"
+                   now (list-item-id item)))
              ;; Insert the new version
              (apply #'sqlite:execute-non-query db
                (if user-id

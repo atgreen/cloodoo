@@ -367,11 +367,60 @@
           (is (= 1 (length bob-lists)))
           (is (string= "Movies" (gethash "name" (first bob-lists)))))))))
 
+(test multi-user-enrichment-inputs-test
+  "Enrichment on a multi-user server sees only the TODO owner's lists and context."
+  (with-test-db
+    (cloodoo::db-save-list-definition (cloodoo:make-list-definition "Hardware") :user-id "alice")
+    (cloodoo::db-save-list-definition (cloodoo:make-list-definition "Movies") :user-id "bob")
+    (cloodoo::db-save-setting "user_context" "Alice lives in Toronto." :user-id "alice")
+    (cloodoo::db-save-setting "user_context" "Bob lives in Ottawa." :user-id "bob")
+    (is (string= "Alice lives in Toronto." (cloodoo::load-user-context :user-id "alice")))
+    (is (string= "Bob lives in Ottawa." (cloodoo::load-user-context :user-id "bob")))
+    (let ((prompt (cloodoo::format-list-definitions-for-prompt "alice")))
+      (is (search "Hardware" prompt))
+      (is (not (search "Movies" prompt))))
+    (is (cloodoo::db-find-list-by-name "movies" :user-id "bob"))
+    (is (null (cloodoo::db-find-list-by-name "movies" :user-id "alice")))))
+
+(test multi-user-list-item-save-scoped-test
+  "Saving one user's list item never closes out or skips another user's item with the same id."
+  (with-test-db
+    (let ((alice-list (cloodoo:make-list-definition "Shopping"))
+          (bob-list (cloodoo:make-list-definition "Shopping")))
+      (cloodoo::db-save-list-definition alice-list :user-id "alice")
+      (cloodoo::db-save-list-definition bob-list :user-id "bob")
+      (let* ((alice-item (cloodoo:make-list-item (cloodoo:list-def-id alice-list) "Milk"))
+             (bob-item (cloodoo:make-list-item (cloodoo:list-def-id bob-list) "Milk")))
+        (setf (cloodoo:list-item-id bob-item) (cloodoo:list-item-id alice-item))
+        (is (cloodoo::db-save-list-item alice-item :user-id "alice"))
+        ;; bob can't attach an item to alice's list
+        (is (null (cloodoo::db-save-list-item
+                   (cloodoo:make-list-item (cloodoo:list-def-id alice-list) "Spy")
+                   :user-id "bob")))
+        ;; bob's identical item with alice's id is stored, not skipped as unchanged
+        (is (cloodoo::db-save-list-item bob-item :user-id "bob"))
+        (is (= 1 (length (cloodoo::db-load-user-list-items "alice"))))
+        (is (= 1 (length (cloodoo::db-load-user-list-items "bob"))))))))
+
+(test multi-user-default-lists-test
+  "Creating a second user's Groceries list (same id, same name) leaves the first user's alone."
+  (with-test-db
+    (cloodoo::ensure-default-lists :user-id "alice")
+    (cloodoo::ensure-default-lists :user-id "bob")
+    (cloodoo::db-save-list-definition (cloodoo:make-list-definition "Movies") :user-id "bob")
+    (is (cloodoo::db-find-list-by-id "groceries" :user-id "alice"))
+    (is (cloodoo::db-find-list-by-id "groceries" :user-id "bob"))
+    (cloodoo::db-save-list-definition (cloodoo:make-list-definition "Movies") :user-id "alice")
+    (is (cloodoo::db-find-list-by-name "Movies" :user-id "bob"))
+    (is (cloodoo::db-find-list-by-name "Movies" :user-id "alice"))))
+
 (test multi-user-list-item-isolation-test
   "Test that list items are isolated by user_id."
   (with-test-db
     (let ((list-def (cloodoo:make-list-definition "Shared List")))
-      (cloodoo::db-save-list-definition list-def)
+      ;; Each user has their own copy of the list, as with the built-in Groceries
+      (cloodoo::db-save-list-definition list-def :user-id "alice")
+      (cloodoo::db-save-list-definition list-def :user-id "bob")
       (let ((list-id (cloodoo:list-def-id list-def)))
         ;; Add item as alice
         (let ((alice-item (cloodoo:make-list-item list-id "Alice's item")))

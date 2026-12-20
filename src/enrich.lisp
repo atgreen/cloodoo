@@ -293,11 +293,12 @@ title=\"ingredients for pound cake\" (Grocery list, sections: Produce/Dairy/Meat
 
 Respond with ONLY the JSON object, no markdown.")
 
-(defun format-list-definitions-for-prompt ()
+(defun format-list-definitions-for-prompt (&optional user-id)
   "Format list definitions from the database for inclusion in the LLM prompt.
+   USER-ID limits them to that user's lists on a multi-user server.
    Returns a string describing available lists, or empty string if none."
   (handler-case
-      (let ((lists (db-load-list-definitions)))
+      (let ((lists (db-load-list-definitions :user-id user-id)))
         (if lists
             (with-output-to-string (s)
               (format s "~%USER LISTS (use exact names; only assign if input clearly matches):~%")
@@ -530,9 +531,10 @@ Respond with ONLY the JSON object, no markdown.")
                   :response response)
       nil)))
 
-(defun enrich-todo-input (raw-title &optional raw-notes)
+(defun enrich-todo-input (raw-title &optional raw-notes user-id)
   "Enrich a raw TODO input string using the LLM.
    RAW-TITLE is the task title, RAW-NOTES is optional description/notes.
+   USER-ID, on a multi-user server, picks whose context and lists to use.
    Returns a plist with enriched fields, or NIL if enrichment fails or is disabled."
   (llog:info "Enrichment request received"
              :raw-title raw-title
@@ -569,8 +571,8 @@ Respond with ONLY the JSON object, no markdown.")
                            (getf url-metadata :title)
                            (getf url-metadata :description)))))
 
-        (let* ((user-context (load-user-context))
-               (list-defs-text (format-list-definitions-for-prompt))
+        (let* ((user-context (load-user-context :user-id user-id))
+               (list-defs-text (format-list-definitions-for-prompt user-id))
                (system-prompt (get-enrichment-system-prompt list-defs-text))
                (user-input (if (and raw-notes (> (length raw-notes) 0))
                                (format nil "title=\"~A\" notes=\"~A\"" raw-title raw-notes)
