@@ -214,6 +214,27 @@
           (:year (lt:timestamp+ base interval :year))
           (otherwise nil))))))
 
+(defun reschedule-to-next-occurrence (todo)
+  "Move a repeating TODO to its next occurrence and reopen it, shifting any due
+   date by the same interval.  Returns the new scheduled date, or NIL (leaving
+   TODO untouched) if it does not repeat."
+  (let ((next-date (calculate-next-occurrence todo)))
+    (when next-date
+      (setf (todo-scheduled-date todo) next-date)
+      (when (todo-due-date todo)
+        (let ((interval (todo-repeat-interval todo))
+              (due (todo-due-date todo)))
+          (setf (todo-due-date todo)
+                (case (todo-repeat-unit todo)
+                  (:day (lt:timestamp+ due interval :day))
+                  (:week (lt:timestamp+ due (* interval 7) :day))
+                  (:month (lt:timestamp+ due interval :month))
+                  (:year (lt:timestamp+ due interval :year))
+                  (otherwise due)))))
+      (setf (todo-status todo) +status-pending+)
+      (setf (todo-completed-at todo) nil))
+    next-date))
+
 ;;── Sync Refresh Message ──────────────────────────────────────────────────────
 
 (tui:defmessage sync-refresh-msg ()

@@ -1032,23 +1032,7 @@
 (defun advance-repeating-todo (model todo)
   "Reschedule a completed repeating TODO to its next occurrence instead of
    marking it done, shifting any due date by the same interval."
-  (let ((next-date (calculate-next-occurrence todo)))
-    (when next-date
-      (setf (todo-scheduled-date todo) next-date)
-      ;; Adjust due-date if it was set (shift by same interval)
-      (when (todo-due-date todo)
-        (let ((interval (todo-repeat-interval todo))
-              (unit (todo-repeat-unit todo)))
-          (setf (todo-due-date todo)
-                (case unit
-                  (:day (lt:timestamp+ (todo-due-date todo) interval :day))
-                  (:week (lt:timestamp+ (todo-due-date todo) (* interval 7) :day))
-                  (:month (lt:timestamp+ (todo-due-date todo) interval :month))
-                  (:year (lt:timestamp+ (todo-due-date todo) interval :year))
-                  (otherwise (todo-due-date todo))))))
-      ;; Keep status as pending (or reset from in-progress)
-      (setf (todo-status todo) +status-pending+)
-      (setf (todo-completed-at todo) nil))
+  (let ((next-date (reschedule-to-next-occurrence todo)))
     (setf (model-status-message model)
           (format nil "Rescheduled to ~A"
                   (lt:format-timestring nil next-date

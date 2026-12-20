@@ -2727,6 +2727,91 @@ URL format: http[s]://HOST[:PORT]/pair/TOKEN"
                        (make-invite-list-command)
                        (make-invite-revoke-command))))
 
+;;── Token Command Group ──────────────────────────────────────────────────────
+
+(defun make-token-create-command ()
+  "Create the 'token create' subcommand."
+  (let ((name-opt (clingon:make-option
+                   :string
+                   :long-name "name"
+                   :key :name
+                   :description "What the token is for (e.g. muse)"))
+        (host-opt (clingon:make-option
+                   :string
+                   :long-name "host"
+                   :key :host
+                   :description "Server hostname, to print the MCP endpoint URL")))
+    (clingon:make-command
+     :name "create"
+     :description "Create an API token for the MCP endpoint (shown once)"
+     :usage "USER_ID"
+     :options (list name-opt host-opt)
+     :handler (lambda (cmd)
+                (let ((user-id (first (clingon:command-arguments cmd)))
+                      (host (clingon:getopt cmd :host)))
+                  (if (null user-id)
+                      (format t "Usage: cloodoo token create USER_ID [--name NAME] [--host HOST]~%")
+                      (multiple-value-bind (token id)
+                          (create-api-token user-id :name (clingon:getopt cmd :name))
+                        (format t "~%~A API token ~D created for '~A'.~%~%"
+                                (tui:colored "✓" :fg (theme-fg :green)) id user-id)
+                        (format t "  Token:  ~A~%" token)
+                        (when host
+                          (format t "  MCP:    https://~A/mcp~%" host))
+                        (format t "  Header: Authorization: Bearer <token>~%~%")
+                        (format t "This is the only time the token is shown. ~
+                                   Revoke it with: cloodoo token revoke ~D~%~%" id))))))))
+
+(defun make-token-list-command ()
+  "Create the 'token list' subcommand."
+  (clingon:make-command
+   :name "list"
+   :description "List API tokens"
+   :handler (lambda (cmd)
+              (declare (ignore cmd))
+              (let ((tokens (db-list-api-tokens)))
+                (cond ((null tokens)
+                       (format t "~%No API tokens.~%~%"))
+                      (t
+                       (format t "~%")
+                       (dolist (token tokens)
+                         (format t "  ~3D  ~A~@[ (~A)~]  created: ~A  last used: ~A~@[  REVOKED ~A~]~%"
+                                 (getf token :id) (getf token :user-id) (getf token :name)
+                                 (getf token :created-at)
+                                 (or (getf token :last-used-at) "never")
+                                 (getf token :revoked-at)))
+                       (format t "~%")))))))
+
+(defun make-token-revoke-command ()
+  "Create the 'token revoke' subcommand."
+  (clingon:make-command
+   :name "revoke"
+   :description "Revoke an API token"
+   :usage "ID"
+   :handler (lambda (cmd)
+              (let* ((arg (first (clingon:command-arguments cmd)))
+                     (id (and arg (parse-integer arg :junk-allowed t))))
+                (cond ((null id)
+                       (format t "Usage: cloodoo token revoke ID  (see: cloodoo token list)~%"))
+                      ((revoke-api-token id)
+                       (format t "~%~A API token ~D revoked.~%~%"
+                               (tui:colored "✓" :fg (theme-fg :green)) id))
+                      (t
+                       (format t "~A No live API token with id ~D.~%"
+                               (tui:colored "✗" :fg (theme-fg :red)) id)))))))
+
+(defun make-token-command ()
+  "Create the 'token' command group."
+  (clingon:make-command
+   :name "token"
+   :description "Manage API tokens for the MCP endpoint"
+   :usage "[command]"
+   :handler (lambda (cmd)
+              (clingon:print-usage cmd t))
+   :sub-commands (list (make-token-create-command)
+                       (make-token-list-command)
+                       (make-token-revoke-command))))
+
 (defun make-app ()
   "Create and return the command-line application."
   (clingon:make-command
@@ -2758,6 +2843,7 @@ URL format: http[s]://HOST[:PORT]/pair/TOKEN"
                        (make-cert-command)
                        (make-user-command)
                        (make-invite-command)
+                       (make-token-command)
                        (make-enrich-pending-command)
                        (make-native-host-command)
                        (make-install-native-host-command))))

@@ -51,6 +51,7 @@
                              (:file "view")
                              (:file "server")
                              (:file "sync")
+                             (:file "mcp")
                              (:file "debug")
                              (:file "cli")
                              (:file "main"))))

@@ -431,6 +431,19 @@
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL,
         completed INTEGER DEFAULT 0
+      )")
+
+    ;; API tokens — bearer tokens for the HTTP API (MCP).  Only a SHA-256
+    ;; hash of each token is kept; the plaintext is shown once at creation.
+    (sqlite:execute-non-query db "
+      CREATE TABLE IF NOT EXISTS api_tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_hash TEXT NOT NULL UNIQUE,
+        user_id TEXT NOT NULL,
+        name TEXT,
+        created_at TEXT NOT NULL,
+        last_used_at TEXT,
+        revoked_at TEXT
       )"))
   t)
 
@@ -748,6 +761,26 @@
       LEFT JOIN blobs b2 ON t.location_info_hash = b2.hash
       WHERE t.valid_to IS NULL
       ORDER BY t.created_at DESC")))
+      (mapcar #'row-to-todo rows))))
+
+(defun db-load-user-todos (user-id &key todo-id)
+  "Load USER-ID's current TODOs, newest first.  With TODO-ID, load only that one
+   (a list of at most one TODO)."
+  (with-db (db)
+    (let ((rows (sqlite:execute-to-list db "
+      SELECT t.row_id, t.id, t.title,
+             COALESCE(b1.content, t.description) as description,
+             t.priority, t.status,
+             t.scheduled_date, t.due_date, t.tags,
+             COALESCE(b2.content, t.location_info) as location_info,
+             t.url, t.created_at, t.completed_at,
+             t.valid_from, t.valid_to, t.device_id, t.repeat_interval,
+             t.repeat_unit, t.enriching_p, t.attachment_hashes
+      FROM todos t
+      LEFT JOIN blobs b1 ON t.description_hash = b1.hash
+      LEFT JOIN blobs b2 ON t.location_info_hash = b2.hash
+      WHERE t.valid_to IS NULL AND t.user_id = ? AND (? IS NULL OR t.id = ?)
+      ORDER BY t.created_at DESC" user-id todo-id todo-id)))
       (mapcar #'row-to-todo rows))))
 
 (defun db-current-valid-from (todo-id)
@@ -1502,6 +1535,31 @@
       list-id)))
       (mapcar #'row-to-list-item rows))))
 
+(defun db-load-user-lists (user-id)
+  "Load USER-ID's current list definitions, ordered by name."
+  (with-db (db)
+    (mapcar #'row-to-list-definition
+            (sqlite:execute-to-list db "
+              SELECT row_id, id, name, description, sections, created_at,
+                     device_id, valid_from, valid_to
+              FROM list_definitions
+              WHERE valid_to IS NULL AND user_id = ?
+              ORDER BY name COLLATE NOCASE" user-id))))
+
+(defun db-load-user-list-items (user-id &key list-id item-id)
+  "Load USER-ID's current list items, ordered by section then title.
+   LIST-ID limits them to one list; ITEM-ID to one item."
+  (with-db (db)
+    (mapcar #'row-to-list-item
+            (sqlite:execute-to-list db "
+              SELECT row_id, id, list_id, title, section, checked, notes,
+                     created_at, device_id, valid_from, valid_to
+              FROM list_items
+              WHERE valid_to IS NULL AND user_id = ?
+                AND (? IS NULL OR list_id = ?) AND (? IS NULL OR id = ?)
+              ORDER BY section COLLATE NOCASE, title COLLATE NOCASE"
+              user-id list-id list-id item-id item-id))))
+
 (defun db-check-list-item (item-id checked)
   "Toggle the checked state of a list item.
    CHECKED should be T or NIL. Returns T on success."
@@ -1893,6 +1951,50 @@
             (sqlite:execute-to-list db "
               SELECT user_id, created_at, created_via
               FROM users ORDER BY created_at DESC"))))
+
+;;── API Token Management ─────────────────────────────────────────────────────
+
+(defun db-create-api-token (token-hash user-id &key name)
+  "Store an API token's TOKEN-HASH for USER-ID.  Returns the new token id."
+  (with-db (db)
+    (sqlite:execute-non-query db "
+      INSERT INTO api_tokens (token_hash, user_id, name, created_at)
+      VALUES (?, ?, ?, ?)"
+      token-hash user-id name (now-iso))
+    (sqlite:last-insert-rowid db)))
+
+(defun db-api-token-user (token-hash)
+  "Return the user id of the live token with TOKEN-HASH, recording its use, or NIL."
+  (with-db (db)
+    (let ((user-id (sqlite:execute-single db "
+            SELECT user_id FROM api_tokens
+            WHERE token_hash = ? AND revoked_at IS NULL" token-hash)))
+      (when user-id
+        (sqlite:execute-non-query db "
+          UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ?"
+          (now-iso) token-hash)
+        user-id))))
+
+(defun db-revoke-api-token (id)
+  "Revoke the live API token with ID.  Returns T if a token was revoked."
+  (with-db (db)
+    (sqlite:execute-non-query db "
+      UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL"
+      (now-iso) id)
+    (plusp (sqlite:execute-single db "SELECT changes()"))))
+
+(defun db-list-api-tokens ()
+  "Return all API tokens (live and revoked) as plists, newest first."
+  (flet ((value (x) (unless (eql x :null) x)))
+    (with-db (db)
+      (mapcar (lambda (row)
+                (destructuring-bind (id token-hash user-id name created-at last-used-at revoked-at) row
+                  (list :id id :token-hash token-hash :user-id user-id :name (value name)
+                        :created-at created-at :last-used-at (value last-used-at)
+                        :revoked-at (value revoked-at))))
+              (sqlite:execute-to-list db "
+                SELECT id, token_hash, user_id, name, created_at, last_used_at, revoked_at
+                FROM api_tokens ORDER BY id DESC")))))
 
 ;;── Recovery Code Management ─────────────────────────────────────────────────
 

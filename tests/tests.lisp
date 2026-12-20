@@ -1136,6 +1136,213 @@
     (setf (gethash "home" selected) t)
     (is (null (cloodoo::single-selected-tag selected)))))
 
+;;── API Tokens & MCP Endpoint ─────────────────────────────────────────────────
+
+(defun mcp-call (user-id method &optional params (id 1))
+  "Send one JSON-RPC request to the MCP handler as USER-ID; return the parsed reply."
+  (let ((request (make-hash-table :test #'equal)))
+    (setf (gethash "jsonrpc" request) "2.0"
+          (gethash "method" request) method)
+    (when id (setf (gethash "id" request) id))
+    (when params (setf (gethash "params" request) params))
+    (let ((reply (cloodoo::mcp-handle-body (com.inuoe.jzon:stringify request) user-id)))
+      (and reply (com.inuoe.jzon:parse reply)))))
+
+(defun mcp-tool (user-id tool &rest args)
+  "Call MCP TOOL with ARGS (a plist of JSON keys and values); return the parsed result."
+  (let ((params (make-hash-table :test #'equal))
+        (arguments (make-hash-table :test #'equal)))
+    (loop for (key value) on args by #'cddr
+          do (setf (gethash key arguments) value))
+    (setf (gethash "name" params) tool
+          (gethash "arguments" params) arguments)
+    (gethash "result" (mcp-call user-id "tools/call" params))))
+
+(defun mcp-tool-data (result)
+  "The structured payload of a successful tool RESULT."
+  (gethash "structuredContent" result))
+
+(test api-token-lifecycle-test
+  "A created token resolves to its user until it is revoked; only its hash is stored."
+  (with-test-db
+    (multiple-value-bind (token id) (cloodoo::create-api-token "alice" :name "muse")
+      (is (str:starts-with-p "cld_" token))
+      (is (string= "alice" (cloodoo::api-token-user token)))
+      (is (null (cloodoo::api-token-user "cld_not-a-real-token")))
+      (is (null (cloodoo::api-token-user nil)))
+      (is (null (find token (cloodoo::db-list-api-tokens)
+                      :key (lambda (row) (getf row :token-hash)) :test #'equal)))
+      (is (cloodoo::revoke-api-token id))
+      (is (null (cloodoo::api-token-user token))))))
+
+(test bearer-token-parsing-test
+  "Only a well-formed Bearer Authorization header yields a token."
+  (is (string= "abc" (cloodoo::bearer-token "Bearer abc")))
+  (is (string= "abc" (cloodoo::bearer-token "bearer   abc ")))
+  (is (null (cloodoo::bearer-token "Basic abc")))
+  (is (null (cloodoo::bearer-token "Bearer ")))
+  (is (null (cloodoo::bearer-token nil))))
+
+(test mcp-initialize-test
+  "initialize advertises tools; notifications get no reply; unknown methods error."
+  (with-test-db
+    (let ((params (make-hash-table :test #'equal)))
+      (setf (gethash "protocolVersion" params) "2025-06-18")
+      (let ((result (gethash "result" (mcp-call "alice" "initialize" params))))
+        (is (string= "2025-06-18" (gethash "protocolVersion" result)))
+        (is (hash-table-p (gethash "tools" (gethash "capabilities" result))))
+        (is (string= "cloodoo" (gethash "name" (gethash "serverInfo" result))))))
+    (is (null (mcp-call "alice" "notifications/initialized" nil nil)))
+    (is (= -32601 (gethash "code" (gethash "error" (mcp-call "alice" "no/such-method")))))
+    (is (= -32700 (gethash "code" (gethash "error"
+                                           (com.inuoe.jzon:parse
+                                            (cloodoo::mcp-handle-body "{not json" "alice"))))))))
+
+(test mcp-tools-list-test
+  "tools/list names every tool and gives each an input schema."
+  (with-test-db
+    (let* ((tools (gethash "tools" (gethash "result" (mcp-call "alice" "tools/list"))))
+           (names (map 'list (lambda (tool) (gethash "name" tool)) tools)))
+      (dolist (expected '("list_todos" "get_todo" "add_todo" "update_todo"
+                          "complete_todo" "delete_todo" "list_lists" "get_list"
+                          "add_list_item" "update_list_item" "remove_list_item"))
+        (is (member expected names :test #'string=)))
+      (is (every (lambda (tool) (hash-table-p (gethash "inputSchema" tool))) tools)))))
+
+(test mcp-add-and-list-todos-test
+  "add_todo stores a TODO for the caller that list_todos then returns."
+  (with-test-db
+    (let* ((added (mcp-tool-data (mcp-tool "alice" "add_todo"
+                                           "title" "Buy milk"
+                                           "priority" "high"
+                                           "due_date" "2027-01-05"
+                                           "tags" #("errand"))))
+           (id (gethash "id" added)))
+      (is (string= "Buy milk" (gethash "title" added)))
+      (is (string= "high" (gethash "priority" added)))
+      (is (string= "2027-01-05" (gethash "due_date" added)))
+      (let ((todos (gethash "todos" (mcp-tool-data (mcp-tool "alice" "list_todos")))))
+        (is (= 1 (length todos)))
+        (is (string= id (gethash "id" (aref todos 0)))))
+      (is (= 1 (length (gethash "todos" (mcp-tool-data
+                                         (mcp-tool "alice" "list_todos" "tag" "errand"))))))
+      (is (= 0 (length (gethash "todos" (mcp-tool-data
+                                         (mcp-tool "alice" "list_todos" "query" "bread")))))))))
+
+(test mcp-user-isolation-test
+  "One user's token can neither see nor change another user's TODOs."
+  (with-test-db
+    (let ((id (gethash "id" (mcp-tool-data (mcp-tool "alice" "add_todo" "title" "Secret")))))
+      (is (= 0 (length (gethash "todos" (mcp-tool-data (mcp-tool "bob" "list_todos"))))))
+      (is (eq t (gethash "isError" (mcp-tool "bob" "get_todo" "id" id))))
+      (is (eq t (gethash "isError" (mcp-tool "bob" "complete_todo" "id" id))))
+      (is (eq t (gethash "isError" (mcp-tool "bob" "delete_todo" "id" id))))
+      (is (string= "pending"
+                   (gethash "status" (mcp-tool-data (mcp-tool "alice" "get_todo" "id" id))))))))
+
+(test mcp-update-complete-delete-test
+  "update_todo changes only the given fields; complete and delete work by id."
+  (with-test-db
+    (let ((id (gethash "id" (mcp-tool-data (mcp-tool "alice" "add_todo"
+                                                     "title" "Draft report"
+                                                     "description" "Q4 numbers")))))
+      (let ((updated (mcp-tool-data (mcp-tool "alice" "update_todo"
+                                              "id" id "title" "Final report"
+                                              "priority" "low"))))
+        (is (string= "Final report" (gethash "title" updated)))
+        (is (string= "low" (gethash "priority" updated)))
+        (is (string= "Q4 numbers" (gethash "description" updated))))
+      (let ((done (mcp-tool-data (mcp-tool "alice" "complete_todo" "id" id))))
+        (is (string= "completed" (gethash "status" done)))
+        (is (stringp (gethash "completed_at" done))))
+      (is (= 0 (length (gethash "todos" (mcp-tool-data (mcp-tool "alice" "list_todos"))))))
+      (is (= 1 (length (gethash "todos" (mcp-tool-data
+                                         (mcp-tool "alice" "list_todos" "status" "completed"))))))
+      (is (not (gethash "isError" (mcp-tool "alice" "delete_todo" "id" id))))
+      (is (= 0 (length (gethash "todos" (mcp-tool-data
+                                         (mcp-tool "alice" "list_todos" "status" "all")))))))))
+
+(test mcp-complete-repeating-todo-test
+  "Completing a repeating TODO reschedules it instead of closing it."
+  (with-test-db
+    (let* ((todo (cloodoo:make-todo "Water plants" :repeat-interval 1 :repeat-unit :week
+                                    :scheduled-date (local-time:parse-timestring "2027-01-04"))))
+      (cloodoo::db-save-todo todo :user-id "alice")
+      (let ((result (mcp-tool-data (mcp-tool "alice" "complete_todo"
+                                             "id" (cloodoo:todo-id todo)))))
+        (is (string= "pending" (gethash "status" result)))
+        (is (string= "2027-01-11" (gethash "scheduled_date" result)))))))
+
+(test mcp-tool-argument-errors-test
+  "Bad tool arguments come back as tool errors, not crashes."
+  (with-test-db
+    (is (eq t (gethash "isError" (mcp-tool "alice" "add_todo"))))
+    (is (eq t (gethash "isError" (mcp-tool "alice" "add_todo" "title" "x" "priority" "urgent"))))
+    (is (eq t (gethash "isError" (mcp-tool "alice" "add_todo" "title" "x" "due_date" "someday"))))
+    (is (eq t (gethash "isError" (mcp-tool "alice" "no_such_tool"))))))
+
+(test mcp-list-lists-test
+  "list_lists shows the user's lists, including the built-in Groceries list."
+  (with-test-db
+    (let* ((lists (gethash "lists" (mcp-tool-data (mcp-tool "alice" "list_lists"))))
+           (groceries (find "groceries" lists :key (lambda (l) (gethash "id" l)) :test #'equal)))
+      (is (not (null groceries)))
+      (is (string= "Groceries" (gethash "name" groceries)))
+      (is (find "Dairy & Eggs" (gethash "sections" groceries) :test #'equal))
+      (is (= 0 (gethash "open_items" groceries))))))
+
+(test mcp-add-list-item-test
+  "add_list_item finds the list by name or id, normalizes the section, and
+   doesn't duplicate an item already on the list."
+  (with-test-db
+    (let* ((added (mcp-tool-data (mcp-tool "alice" "add_list_item" "list" "groceries"
+                                           "title" "Milk" "section" "dairy & eggs")))
+           (id (gethash "id" added)))
+      (is (string= "Milk" (gethash "title" added)))
+      (is (string= "Dairy & Eggs" (gethash "section" added)))
+      (is (null (gethash "checked" added)))
+      (let ((again (mcp-tool-data (mcp-tool "alice" "add_list_item" "list" "Groceries"
+                                            "title" "milk"))))
+        (is (string= id (gethash "id" again)))
+        (is (eq t (gethash "already_on_list" again))))
+      (let ((items (gethash "items" (mcp-tool-data (mcp-tool "alice" "get_list"
+                                                             "list" "Groceries")))))
+        (is (= 1 (length items))))
+      (is (eq t (gethash "isError" (mcp-tool "alice" "add_list_item"
+                                             "list" "No Such List" "title" "x")))))))
+
+(test mcp-check-and-remove-list-item-test
+  "Checking hides an item from the open view; re-adding unchecks it; remove deletes it."
+  (with-test-db
+    (let ((id (gethash "id" (mcp-tool-data (mcp-tool "alice" "add_list_item"
+                                                     "list" "groceries" "title" "Eggs")))))
+      (is (eq t (gethash "checked" (mcp-tool-data (mcp-tool "alice" "update_list_item"
+                                                            "id" id "checked" t)))))
+      (is (= 0 (length (gethash "items" (mcp-tool-data
+                                         (mcp-tool "alice" "get_list" "list" "groceries"
+                                                   "include_checked" nil))))))
+      (is (= 1 (length (gethash "items" (mcp-tool-data
+                                         (mcp-tool "alice" "get_list" "list" "groceries"))))))
+      (let ((readded (mcp-tool-data (mcp-tool "alice" "add_list_item"
+                                              "list" "groceries" "title" "eggs"))))
+        (is (string= id (gethash "id" readded)))
+        (is (null (gethash "checked" readded))))
+      (is (not (gethash "isError" (mcp-tool "alice" "remove_list_item" "id" id))))
+      (is (= 0 (length (gethash "items" (mcp-tool-data
+                                         (mcp-tool "alice" "get_list" "list" "groceries")))))))))
+
+(test mcp-list-user-isolation-test
+  "Every user has a list with id \"groceries\"; one user's items stay invisible to another."
+  (with-test-db
+    (let ((id (gethash "id" (mcp-tool-data (mcp-tool "alice" "add_list_item"
+                                                     "list" "groceries" "title" "Secret")))))
+      (is (= 0 (length (gethash "items" (mcp-tool-data
+                                         (mcp-tool "bob" "get_list" "list" "groceries"))))))
+      (is (eq t (gethash "isError" (mcp-tool "bob" "update_list_item" "id" id "checked" t))))
+      (is (eq t (gethash "isError" (mcp-tool "bob" "remove_list_item" "id" id))))
+      (is (= 1 (length (gethash "items" (mcp-tool-data
+                                         (mcp-tool "alice" "get_list" "list" "groceries")))))))))
+
 ;;── Run Tests ──────────────────────────────────────────────────────────────────
 
 (defun run-tests ()
