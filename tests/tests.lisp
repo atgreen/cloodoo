@@ -1343,6 +1343,58 @@
       (is (= 1 (length (gethash "items" (mcp-tool-data
                                          (mcp-tool "alice" "get_list" "list" "groceries")))))))))
 
+;;; A stand-in for cloodoo's LLM: Milk and Eggs are dairy, Apples are produce,
+;;; anything else gets no section.
+(defun fake-list-sorter (titles list-def)
+  (declare (ignore list-def))
+  (mapcar (lambda (title)
+            (cond ((member title '("Milk" "Eggs") :test #'string-equal) "dairy & eggs")
+                  ((string-equal title "Apples") "Produce")))
+          titles))
+
+(test mcp-add-list-item-sorted-by-llm-test
+  "cloodoo's LLM picks the section; the caller's section is only a fallback."
+  (with-test-db
+    (let ((cloodoo::*list-sorter* 'fake-list-sorter))
+      (is (string= "Dairy & Eggs"
+                   (gethash "section" (mcp-tool-data (mcp-tool "alice" "add_list_item"
+                                                               "list" "groceries" "title" "Milk"
+                                                               "section" "Frozen")))))
+      (is (string= "Frozen"
+                   (gethash "section" (mcp-tool-data (mcp-tool "alice" "add_list_item"
+                                                               "list" "groceries" "title" "Ice Cream"
+                                                               "section" "frozen"))))))
+    (let ((cloodoo::*list-sorter* (constantly nil)))
+      (is (string= "Produce"
+                   (gethash "section" (mcp-tool-data (mcp-tool "alice" "add_list_item"
+                                                               "list" "groceries" "title" "Kiwi"
+                                                               "section" "produce"))))))))
+
+(test mcp-sort-list-test
+  "sort_list moves every item, checked or not, into the section the LLM picks."
+  (with-test-db
+    (let ((cloodoo::*list-sorter* (constantly nil)))
+      (mcp-tool "alice" "add_list_item" "list" "groceries" "title" "Milk" "section" "Frozen")
+      (mcp-tool "alice" "add_list_item" "list" "groceries" "title" "Apples")
+      (let ((id (gethash "id" (mcp-tool-data (mcp-tool "alice" "add_list_item"
+                                                       "list" "groceries" "title" "Eggs")))))
+        (mcp-tool "alice" "update_list_item" "id" id "checked" t)))
+    (is (eq t (gethash "isError" (mcp-tool "alice" "sort_list" "list" "groceries"))))
+    (let* ((cloodoo::*list-sorter* 'fake-list-sorter)
+           (result (mcp-tool-data (mcp-tool "alice" "sort_list" "list" "Groceries")))
+           (items (gethash "items" (mcp-tool-data (mcp-tool "alice" "get_list"
+                                                            "list" "groceries")))))
+      (is (= 3 (gethash "items" result)))
+      (is (= 3 (length (gethash "moved" result))))
+      (flet ((section-of (title)
+               (gethash "section" (find title items :key (lambda (i) (gethash "title" i))
+                                                    :test #'string=))))
+        (is (string= "Dairy & Eggs" (section-of "Milk")))
+        (is (string= "Dairy & Eggs" (section-of "Eggs")))
+        (is (string= "Produce" (section-of "Apples"))))
+      (is (= 0 (length (gethash "moved" (mcp-tool-data
+                                         (mcp-tool "alice" "sort_list" "list" "groceries")))))))))
+
 ;;── Run Tests ──────────────────────────────────────────────────────────────────
 
 (defun run-tests ()

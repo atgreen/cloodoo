@@ -355,6 +355,22 @@
     (or (find section (list-def-sections list-def) :test #'string-equal)
         (str:trim section))))
 
+(defvar *list-sorter* 'suggest-list-sections
+  "Function of (titles list-def) returning the section cloodoo's LLM picks for
+   each title, or NIL when it can't.  Tests rebind it to avoid the network.")
+
+(defun sort-into-sections (list-def titles)
+  "The section cloodoo's LLM picks for each of TITLES on LIST-DEF, spelled as
+   the list spells it (NIL where none fits), or NIL when the list has no
+   sections or the LLM is unavailable."
+  (let ((sections (list-def-sections list-def)))
+    (when (and sections titles)
+      (let ((picked (funcall *list-sorter* titles list-def)))
+        (when (= (length picked) (length titles))
+          (mapcar (lambda (section)
+                    (and section (find section sections :test #'string-equal)))
+                  picked))))))
+
 (defun store-user-list-item (user-id item)
   "Save list ITEM for USER-ID and push it to the user's connected devices."
   (unless (let ((*suppress-change-notifications* t))
@@ -390,24 +406,62 @@
    reused (and unchecked) rather than duplicated."
   (let* ((list-def (find-user-list user-id (string-argument arguments "list" :required t)))
          (title (str:trim (string-argument arguments "title" :required t)))
-         (section (canonical-section list-def (string-argument arguments "section")))
+         (suggested (canonical-section list-def (string-argument arguments "section")))
          (notes (string-argument arguments "notes"))
          (existing (find title (db-load-user-list-items user-id :list-id (list-def-id list-def))
                          :key #'list-item-title :test #'string-equal)))
-    (cond ((and existing (not (list-item-checked existing)))
-           (let ((result (list-item-json existing)))
-             (setf (gethash "already_on_list" result) t)
-             result))
-          (existing
-           (setf (list-item-checked existing) nil)
-           (when section (setf (list-item-section existing) section))
-           (when notes (setf (list-item-notes existing) notes))
-           (list-item-json (store-user-list-item user-id existing)))
-          (t
-           (list-item-json
-            (store-user-list-item user-id (make-list-item (list-def-id list-def) title
-                                                          :section section :notes notes
-                                                          :device-id (get-device-id))))))))
+    (flet ((section-for (current)
+             ;; cloodoo's LLM decides; the caller's section is the fallback.
+             (or (first (sort-into-sections list-def (list title)))
+                 suggested
+                 current)))
+      (cond ((and existing (not (list-item-checked existing)))
+             (let ((result (list-item-json existing)))
+               (setf (gethash "already_on_list" result) t)
+               result))
+            (existing
+             (setf (list-item-checked existing) nil
+                   (list-item-section existing) (or (list-item-section existing)
+                                                    (section-for nil)))
+             (when notes (setf (list-item-notes existing) notes))
+             (list-item-json (store-user-list-item user-id existing)))
+            (t
+             (list-item-json
+              (store-user-list-item user-id (make-list-item (list-def-id list-def) title
+                                                            :section (section-for nil)
+                                                            :notes notes
+                                                            :device-id (get-device-id)))))))))
+
+(defparameter *sort-batch-size* 40
+  "How many items one LLM call sorts.")
+
+(defun tool-sort-list (arguments user-id)
+  "Re-sort every item on one of USER-ID's lists into the section cloodoo's LLM picks."
+  (let* ((list-def (find-user-list user-id (string-argument arguments "list" :required t)))
+         (items (db-load-user-list-items user-id :list-id (list-def-id list-def)))
+         (moved '()))
+    (unless (list-def-sections list-def)
+      (tool-error "~A has no sections to sort into." (list-def-name list-def)))
+    (loop for batch on items by (lambda (rest) (nthcdr *sort-batch-size* rest))
+          for chunk = (subseq batch 0 (min *sort-batch-size* (length batch)))
+          for sections = (sort-into-sections list-def (mapcar #'list-item-title chunk))
+          do (unless sections
+               (tool-error "cloodoo's LLM could not sort the list~@[; ~D item~:P were moved before it failed~]."
+                           (and moved (length moved))))
+             (loop for item in chunk
+                   for section in sections
+                   unless (or (null section)
+                              (equal section (list-item-section item)))
+                     do (push (json-object "id" (list-item-id item)
+                                           "title" (list-item-title item)
+                                           "from" (json-or-null (list-item-section item))
+                                           "to" section)
+                              moved)
+                        (setf (list-item-section item) section)
+                        (store-user-list-item user-id item)))
+    (json-object "list" (list-def-name list-def)
+                 "items" (length items)
+                 "moved" (coerce (nreverse moved) 'vector))))
 
 (defun tool-update-list-item (arguments user-id)
   "Check, uncheck or edit one of USER-ID's list items."
@@ -514,11 +568,12 @@
                                                        "description" "Include checked-off items (default true)."))
          #'tool-get-list)
    (list "add_list_item"
-         "Put an item on a list. If an item with the same title is there already, it is reused (and unchecked if it was checked)."
+         (str:concat "Put an item on a list. cloodoo sorts it into the list's sections itself. "
+                     "If an item with the same title is there already, it is reused (and unchecked if it was checked).")
          (object-schema '("list" "title")
                         "list" (list-reference-schema)
                         "title" (string-schema "The item, e.g. \"Milk (2%)\".")
-                        "section" (string-schema "Section, preferably one of the list's sections from list_lists.")
+                        "section" (string-schema "Usually leave this out: cloodoo picks the section. Used only when cloodoo can't.")
                         "notes" (string-schema "Optional notes."))
          #'tool-add-list-item)
    (list "update_list_item"
@@ -530,6 +585,10 @@
                         "section" (string-schema "New section; null or \"\" clears it.")
                         "notes" (string-schema "New notes; null or \"\" clears them."))
          #'tool-update-list-item)
+   (list "sort_list"
+         "Re-sort every item on a list into the section cloodoo picks. Returns the items that moved."
+         (object-schema '("list") "list" (list-reference-schema))
+         #'tool-sort-list)
    (list "remove_list_item" "Take an item off its list."
          (object-schema '("id") "id" (string-schema "The item's id, from get_list."))
          #'tool-remove-list-item)))

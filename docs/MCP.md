@@ -35,7 +35,8 @@ The server shows the token once and stores only its SHA-256 hash.
 | `delete_todo` | Moves the TODO to the trash, where the TUI can restore it. |
 | `list_lists` | The user's lists (Groceries and any others), with sections and open/total item counts. |
 | `get_list` | A list's items by `list` (name or id). `include_checked` defaults to true. |
-| `add_list_item` | `list` and `title` are required; `section` and `notes` are optional. A section is matched to the list's own spelling. An item with the same title is reused (and unchecked) instead of being added twice. |
+| `add_list_item` | `list` and `title` are required; `notes` is optional. cloodoo's LLM picks the section; a `section` you pass is used only when the LLM can't. An item with the same title is reused (and unchecked) instead of being added twice. |
+| `sort_list` | Re-sorts every item on a list (checked ones too) into the section cloodoo's LLM picks. Returns the items that moved. |
 | `update_list_item` | Check off (`checked`), uncheck, or edit `title`, `section`, `notes` by item `id`. |
 | `remove_list_item` | Takes an item off its list. |
 

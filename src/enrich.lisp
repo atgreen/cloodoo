@@ -631,6 +631,50 @@ Respond with ONLY the JSON object, no markdown.")
                   :raw-title raw-title)
       nil)))
 
+(defparameter *list-sort-prompt-template*
+  "You sort items on the user's list \"~A\"~@[ (~A)~] into its sections.
+
+Sections: ~{~A~^ | ~}
+
+For each numbered item, pick the one section where the user would find it
+(for groceries, the store aisle). Use a section name exactly as written above.
+Use null only when no section fits at all.
+
+Return ONLY a JSON object: {\"sections\": [...]}, one entry per item, in item order.
+
+Items:
+~{~A~%~}")
+
+(defun suggest-list-sections (titles list-def)
+  "The sections the LLM picks for TITLES on LIST-DEF, one per title (a section
+   name or NIL), or NIL when the LLM is unavailable or its answer is unusable."
+  (let ((completer (and *enrichment-enabled*
+                        (or (eql *llm-provider* :ollama) *llm-api-key*)
+                        (make-completer))))
+    (when (and completer titles (list-def-sections list-def))
+      (handler-case
+          (let* ((prompt (format nil *list-sort-prompt-template*
+                                 (list-def-name list-def)
+                                 (list-def-description list-def)
+                                 (list-def-sections list-def)
+                                 (loop for title in titles
+                                       for i from 1
+                                       collect (format nil "~D. ~A" i title))))
+                 (response (completions:get-completion completer prompt
+                                                       :max-tokens 4096
+                                                       :response-format (get-json-response-format)))
+                 (data (jzon:parse (extract-json-from-response response)))
+                 (sections (and (hash-table-p data) (gethash "sections" data))))
+            (cond ((and (vectorp sections) (= (length sections) (length titles)))
+                   (map 'list (lambda (section) (and (stringp section) section)) sections))
+                  (t (llog:warn "List sort answer did not match the items"
+                                :list (list-def-name list-def) :response response)
+                     nil)))
+        (error (e)
+          (llog:error "List sort LLM call failed"
+                      :list (list-def-name list-def) :error-message (format nil "~A" e))
+          nil)))))
+
 (defun category-to-tag (category)
   "Convert a category string to a lowercase tag."
   (when category
