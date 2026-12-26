@@ -41,7 +41,7 @@ cl-reexport, ghcr.io/ocicl/cl-reexport@sha256:c795feb3e3727a19e61797187eb31bac1e
 cl-reexport-test, ghcr.io/ocicl/cl-reexport@sha256:c795feb3e3727a19e61797187eb31bac1e855b1332335d26752200a28e9b9da8, cl-reexport-20240503-03ad7a0/cl-reexport-test.asd
 cl-unicode, ghcr.io/ocicl/cl-unicode@sha256:d98f12c1271fb3c1812a27d64dfbe95b0bc5bcfd545b71b8101874e61270b120, cl-unicode-20240503-07e7ff5/cl-unicode.asd
 cl-utilities, ghcr.io/ocicl/cl-utilities@sha256:e5e0676a4e0627332a0fe64d56ed4f1890f0466d715a11e8d95561b4c2baa38f, cl-utilities-20240503-6b4de39/cl-utilities.asd
-cl-x509, ghcr.io/ocicl/cl-x509@sha256:1d7b975c4d5b0c5a82e731d28f68d3de9870307d176549e05e9ff72044eb33f8, cl-x509-20260401-60d7969/cl-x509.asd
+cl-x509, ghcr.io/ocicl/cl-x509@sha256:8260535a6672fb55ec852c07f8774696e5df32d1155a9e2fd2f4d97d57202932, cl-x509-20261226-b85cd6f/cl-x509.asd
 cl_plus_ssl, ghcr.io/ocicl/cl_plus_ssl@sha256:fa7f7c0b3d1cd9a33d84bf8cbed109b32e8598b0f5d62b76b771ae3d98960751, cl-plus-ssl-20261219-7e2df33/cl+ssl.asd
 cl_plus_ssl.test, ghcr.io/ocicl/cl_plus_ssl@sha256:fa7f7c0b3d1cd9a33d84bf8cbed109b32e8598b0f5d62b76b771ae3d98960751, cl-plus-ssl-20261219-7e2df33/cl+ssl.test.asd
 clingon, ghcr.io/ocicl/clingon@sha256:86d223916b6131b6754bd6902a189a87f2df0a780dbb53c691947a8c8781d403, clingon-20261204-03388b8/clingon.asd
